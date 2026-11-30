@@ -73,7 +73,7 @@ impl DemoGenerator {
                 data.gps.set(demo_fix(59, DEMO_BASE_TIME_S), now_ms);
             }
             DemoMode::Sweep => {
-                let rpm = triangle(now_ms, 20_000, 800, 7500) as u16;
+                let rpm = triangle(now_ms, 20_000, 800, 8500) as u16;
                 let speed = triangle(now_ms, 30_000, 0, 160) as u16;
                 let water = triangle(now_ms, 60_000, 70, 105) as i16;
                 let oil = triangle(now_ms, 60_000, 80, 120) as i16;
@@ -210,7 +210,7 @@ mod tests {
         let a = run(DemoMode::Sweep, 0);
         let b = run(DemoMode::Sweep, 10_000); // 回転数の半周期（頂点）
         assert_eq!(a.rpm, Some(800));
-        assert_eq!(b.rpm, Some(7500));
+        assert_eq!(b.rpm, Some(8500));
     }
 
     #[test]
