@@ -43,8 +43,8 @@ const ICON_OIL: &CStr = c"\u{ec15}";
 const ICON_GEAR: &CStr = c"\u{f337}";
 
 // 回転数通知の設定。仮の値（表示確認用。実車の限界回転数やエンジン保護を保証しない）
-const NOTICE_ACTIVATE_RPM: u16 = 6500;
-const NOTICE_RELEASE_RPM: u16 = 6000;
+const NOTICE_ACTIVATE_RPM: u16 = 7500;
+const NOTICE_RELEASE_RPM: u16 = 7000;
 const NOTICE_BLINK_MS: u32 = 400;
 
 /// 仮データで動作していることを画面に出す（右上のタグ。タップで仮データの種類を切り替える）。
@@ -66,10 +66,10 @@ const ARC_R: f32 = ARC_SIZE as f32 / 2.0;
 const ARC_CX: f32 = ARC_X as f32 + ARC_R;
 const ARC_CY: f32 = ARC_Y as f32 + ARC_R;
 const ARC_START_DEG: i32 = 135; // 0rpm（左下）。LVGLの角度は3時方向が0度で時計回り
-const ARC_END_DEG: i32 = 45; // 8000rpm（右下）。270度の範囲
-const RPM_MAX: i16 = 8000;
+const ARC_END_DEG: i32 = 45; // 9000rpm（右下）。270度の範囲
+const RPM_MAX: i16 = 9000;
 // 赤い帯の開始（仮の値。実車の限界回転数やエンジン保護を保証しない）
-const RPM_REDLINE_FROM: i32 = 7000;
+const RPM_REDLINE_FROM: i32 = 7500;
 
 // 温度メーター（温度重視画面）の形状。上半分の半円（180度）
 const TEMP_ARC_SIZE: i32 = 356;
@@ -470,7 +470,7 @@ pub unsafe fn build_screens() {
 
 /// 総合画面：回転数メーター、車速、ギア、水温、油温、アクセル開度。
 unsafe fn build_general(p: *mut lv_obj_t, f: &Fonts) -> GeneralPage {
-    // 回転数メーター（0〜8000rpm、270度）。下から順に、背景、7000rpm以上の赤い帯、現在値の円弧を重ねる
+    // 回転数メーター（0〜9000rpm、270度）。下から順に、背景、7500rpm以上の赤い帯、現在値の円弧を重ねる
     band_arc(p, ARC_X, ARC_Y, ARC_SIZE, ARC_W, ARC_START_DEG, ARC_END_DEG, TRACK);
     band_arc(p, ARC_X, ARC_Y, ARC_SIZE, ARC_W, rpm_to_deg(RPM_REDLINE_FROM), ARC_END_DEG, RED);
     let rpm_arc = make_arc(p, ARC_X, ARC_Y, ARC_SIZE, ARC_W);
