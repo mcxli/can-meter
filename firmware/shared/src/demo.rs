@@ -48,14 +48,17 @@ impl DemoMode {
 #[derive(Debug, Clone, Copy)]
 pub struct DemoGenerator {
     mode: DemoMode,
+    /// この種類を始めた時刻 [ms]（`Stale` の受信期間を、ここから数える）
+    start_ms: u64,
 }
 
-/// `Stale` で、最初に値を受信する期間 [ms]。
+/// `Stale` で、最初に値を受信する期間 [ms]（種類を始めた時刻から数える）。
 pub const STALE_ACTIVE_MS: u64 = 2000;
 
 impl DemoGenerator {
-    pub const fn new(mode: DemoMode) -> Self {
-        Self { mode }
+    /// 時刻 `start_ms` から、種類 `mode` の仮データを作る。
+    pub const fn new(mode: DemoMode, start_ms: u64) -> Self {
+        Self { mode, start_ms }
     }
 
     pub const fn mode(&self) -> DemoMode {
@@ -104,7 +107,7 @@ impl DemoGenerator {
                 data.gps.set(bad, now_ms);
             }
             DemoMode::Stale => {
-                if now_ms < STALE_ACTIVE_MS {
+                if now_ms.saturating_sub(self.start_ms) < STALE_ACTIVE_MS {
                     set_all(data, 3200, 60, 88, 96, 24, Gear::Forward(3), now_ms);
                     data.gps.set(demo_fix(59, DEMO_BASE_TIME_S), now_ms);
                 }
@@ -164,7 +167,7 @@ mod tests {
 
     fn run(mode: DemoMode, now_ms: u64) -> crate::vehicle::VehicleSnapshot {
         let mut d = VehicleData::default();
-        let g = DemoGenerator::new(mode);
+        let g = DemoGenerator::new(mode, 0);
         // 100ms周期で時刻 now_ms まで受信を繰り返す
         let mut t = 0;
         while t <= now_ms {
@@ -189,7 +192,7 @@ mod tests {
     fn 連続変化は常に範囲内で有効() {
         let l = Limits::provisional();
         let mut d = VehicleData::default();
-        let g = DemoGenerator::new(DemoMode::Sweep);
+        let g = DemoGenerator::new(DemoMode::Sweep, 0);
         for t in (0..120_000).step_by(100) {
             g.tick(t, &mut d);
             let s = d.snapshot(t, &l);
@@ -248,6 +251,26 @@ mod tests {
         let late = run(DemoMode::Stale, 3000);
         assert_eq!(late.rpm, None);
         assert_eq!(late.gear, None);
+    }
+
+    #[test]
+    fn 更新停止は切り替えた時刻から数える() {
+        // 起動から10秒後に切り替えた場合も、切り替えから2秒間は受信する
+        let l = Limits::provisional();
+        let mut d = VehicleData::default();
+        let g = DemoGenerator::new(DemoMode::Stale, 10_000);
+        let mut t = 10_000;
+        while t <= 11_500 {
+            g.tick(t, &mut d);
+            t += 100;
+        }
+        assert_eq!(d.snapshot(11_500, &l).rpm, Some(3200));
+        // 最後の受信は11,900ms。タイムアウト1000msを超える13,000msで無効
+        while t <= 13_000 {
+            g.tick(t, &mut d);
+            t += 100;
+        }
+        assert_eq!(d.snapshot(13_000, &l).rpm, None);
     }
 
     #[test]

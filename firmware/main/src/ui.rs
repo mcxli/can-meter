@@ -457,7 +457,7 @@ pub unsafe fn build_screens() {
         race,
         gps,
         data: VehicleData::default(),
-        generator: DemoGenerator::new(DemoMode::Sweep),
+        generator: DemoGenerator::new(DemoMode::Sweep, u64::from(lv_tick_get())),
         notice: ShiftNotice::new(notice_cfg),
         gear_applied: [None; 2],
         perf_monitor_applied: false,
@@ -757,7 +757,7 @@ unsafe fn apply_log_state(ui: &mut Ui) {
 /// 右上のタグが押された：仮データの種類を、次へ切り替える（無効値・異常値・更新停止の表示確認用）。
 unsafe extern "C" fn on_demo_tag(_e: *mut lv_event_t) {
     if let Some(ui) = UI.lock().unwrap().as_mut() {
-        ui.generator = DemoGenerator::new(ui.generator.mode().next());
+        ui.generator = DemoGenerator::new(ui.generator.mode().next(), u64::from(lv_tick_get()));
         ui.data = VehicleData::default(); // 前の種類の値を引き継がない
         update_demo_tag(ui);
     }
