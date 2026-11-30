@@ -6,6 +6,7 @@
 pub mod can;
 pub mod decode;
 pub mod demo;
+pub mod latency;
 pub mod log_format;
 pub mod log_policy;
 pub mod reading;

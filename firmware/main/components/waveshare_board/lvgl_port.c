@@ -14,6 +14,7 @@
 #include "esp_log.h"
 #include "lvgl.h"
 #include "lvgl_port.h"
+#include "ui_glue.h"
 
 static const char *TAG = "lv_port";                      // Tag for logging
 static SemaphoreHandle_t lvgl_mux;                       // LVGL mutex for synchronization
@@ -283,6 +284,10 @@ static void flush_callback(lv_disp_drv_t *drv, const lv_area_t *area, lv_color_t
         /* Wait for the last frame buffer to complete transmission */
         ulTaskNotifyValueClear(NULL, ULONG_MAX);
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        // 表示遅延の測定：前のフレームのバウンスバッファへの写しが終わった通知（on_bounce_frame_finish）のあと、
+        // このタスクが再開した時刻を記録する。ドライバーは、ここから新しいフレームバッファを読み始める。
+        // 液晶に出し終わる時刻ではない（使用中の設定：AVOID_TEAR_MODE=3・回転0の処理にだけ入れている）
+        ui_glue_note_frame_shown();
     }
 
     lv_disp_flush_ready(drv); // Mark the display flush as complete

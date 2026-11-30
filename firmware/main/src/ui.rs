@@ -7,6 +7,7 @@
 
 use esp_idf_svc::sys::*;
 use shared::demo::{DemoGenerator, DemoMode};
+use shared::latency::{LatencyProbe, LatencyStats};
 use shared::shift_notice::{GearDisplay, ShiftNotice, ShiftNoticeConfig};
 use shared::vehicle::{
     format_degrees, format_time, value_or_dash, Limits, VehicleData, VehicleSnapshot,
@@ -14,6 +15,7 @@ use shared::vehicle::{
 use crate::logger::LogState;
 use std::ffi::{c_void, CStr, CString};
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 // 配色（サンプル画像に合わせた仮の値）
@@ -124,6 +126,12 @@ struct Txt {
     last: String,
 }
 
+/// 文字を変えた回数（表示遅延の測定で、このタイマーの処理で文字が変わったかを見る）
+static TEXT_CHANGES: AtomicU32 = AtomicU32::new(0);
+
+/// 表示遅延の集計をログに出す間隔 [us]
+const LATENCY_REPORT_US: u64 = 10_000_000;
+
 impl Txt {
     fn new(obj: *mut lv_obj_t) -> Self {
         Self { obj, last: String::new() }
@@ -133,6 +141,7 @@ impl Txt {
         if text != self.last {
             set_text(self.obj, &text);
             self.last = text;
+            TEXT_CHANGES.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -206,6 +215,18 @@ struct Ui {
     gear_applied: [Option<GearDisplay>; 2],
     /// 性能モニタの表示・非表示を反映済みか（LVGLが最初の描画で部品を作るため、作られるまで繰り返す）
     perf_monitor_applied: bool,
+    /// 表示遅延の測定（文字を変えてから、表示に切り替わるまで）
+    latency: LatencyProbe,
+    /// 表示遅延の集計（直近の報告から）と累計
+    latency_window: LatencyStats,
+    latency_total: LatencyStats,
+    /// 画面の更新（`on_timer`）の実際の間隔の集計（直近の報告から）と累計
+    interval_window: LatencyStats,
+    interval_total: LatencyStats,
+    /// 前回の `on_timer` の時刻 [us]
+    last_timer_us: Option<u64>,
+    /// 最後に表示遅延を報告した時刻 [us]（`esp_timer_get_time`。64ビットで、一周しない）
+    latency_reported_us: u64,
 }
 
 // LVGLのオブジェクトは、LVGLのロックを保持して操作するため、スレッド間で移してよい
@@ -461,6 +482,13 @@ pub unsafe fn build_screens() {
         notice: ShiftNotice::new(notice_cfg),
         gear_applied: [None; 2],
         perf_monitor_applied: false,
+        latency: LatencyProbe::new(),
+        latency_window: LatencyStats::new(),
+        latency_total: LatencyStats::new(),
+        interval_window: LatencyStats::new(),
+        interval_total: LatencyStats::new(),
+        last_timer_us: None,
+        latency_reported_us: esp_timer_get_time() as u64,
     };
     show_page(&mut ui, PAGE_GENERAL);
     update_demo_tag(&mut ui);
@@ -694,6 +722,8 @@ unsafe fn build_gps(p: *mut lv_obj_t, f: &Fonts) -> GpsPage {
 /// 表示するページを切り替え、ボタンの強調を更新する。
 unsafe fn show_page(ui: &mut Ui, index: usize) {
     ui.current = index;
+    // 表示遅延：測定中の文字が隠れるため、その測定を捨てる（次の表示の切り替わりは、別の画面のもの）
+    ui.latency = LatencyProbe::new();
     for i in 0..PAGE_COUNT {
         if i == index {
             lv_obj_clear_flag(ui.pages[i], LV_OBJ_FLAG_HIDDEN as lv_obj_flag_t);
@@ -768,7 +798,22 @@ unsafe extern "C" fn on_timer(_timer: *mut lv_timer_t) {
     let mut guard = UI.lock().unwrap();
     let Some(ui) = guard.as_mut() else { return };
     let now_ms = u64::from(lv_tick_get());
-
+    // 表示遅延：この処理で値を受け取った時刻（仮データでは、ここで生成する）
+    let received_us = esp_timer_get_time() as u64;
+    // 画面の更新の実際の間隔（CANの値が、画面の処理に取り込まれるまでの待ちの上限に当たる）
+    if let Some(last) = ui.last_timer_us.replace(received_us) {
+        let interval = received_us.saturating_sub(last);
+        ui.interval_window.add(interval);
+        ui.interval_total.add(interval);
+    }
+    // 前回までに変えた文字を含むフレームが、表示に切り替わっていれば、遅れを数える
+    let shown_us = ui_glue_latency_take_shown_us();
+    if shown_us >= 0 {
+        if let Some(latency) = ui.latency.frame_shown(shown_us as u64) {
+            ui.latency_window.add(latency);
+            ui.latency_total.add(latency);
+        }
+    }
     ui.generator.tick(now_ms, &mut ui.data);
     let snap = ui.data.snapshot(now_ms, &Limits::provisional());
 
@@ -777,6 +822,8 @@ unsafe extern "C" fn on_timer(_timer: *mut lv_timer_t) {
         ui.perf_monitor_applied = apply_perf_monitor_visibility();
     }
 
+    // 表示遅延は、車両情報・GPSの文字の変化だけで測る（記録の状態の文字などは含めない）
+    let changes_before = TEXT_CHANGES.load(Ordering::Relaxed);
     // 表示中のページだけ更新する（非表示のページは、表示したときに最新の状態へ更新される）
     match ui.current {
         0 => update_general(&mut ui.general, &snap),
@@ -784,6 +831,7 @@ unsafe extern "C" fn on_timer(_timer: *mut lv_timer_t) {
         2 => update_race(&mut ui.race, &snap),
         _ => update_gps(&mut ui.gps, &snap),
     }
+    let values_changed = TEXT_CHANGES.load(Ordering::Relaxed) != changes_before;
 
     // ギアの色（回転数通知）。総合・レースの両画面に同じ状態を使い、切り替えでリセットしない
     let display = ui.notice.update(snap.rpm, snap.gear.is_some(), now_ms);
@@ -799,6 +847,36 @@ unsafe extern "C" fn on_timer(_timer: *mut lv_timer_t) {
             ui.gear_applied[i] = Some(display);
         }
     }
+
+    // 表示遅延：文字が変わったら、測り始める（測定中なら、先に変えた時刻を保つ）
+    // ログを出す回は、ログの出力が描画を遅らせるため、測定を始めない
+    let report_due = received_us.saturating_sub(ui.latency_reported_us) >= LATENCY_REPORT_US;
+    if values_changed && !report_due && ui.latency.changed(received_us) {
+        ui_glue_latency_arm();
+    }
+    if report_due {
+        ui.latency_reported_us = received_us;
+        if SHOW_DEMO_TAG {
+            log::info!(
+                "表示遅延 直近: {} / 累計: {}",
+                latency_summary(&ui.latency_window),
+                latency_summary(&ui.latency_total)
+            );
+            log::info!(
+                "更新の間隔 直近: {} / 累計: {}",
+                latency_summary(&ui.interval_window),
+                latency_summary(&ui.interval_total)
+            );
+        }
+        ui.latency_window = LatencyStats::new();
+        ui.interval_window = LatencyStats::new();
+    }
+}
+
+/// 表示遅延の集計を、ログ用の文字列にする（ミリ秒、小数1桁）。
+fn latency_summary(s: &LatencyStats) -> String {
+    let ms = |us: Option<u64>| us.map_or("-".to_string(), |v| format!("{:.1}ms", v as f64 / 1000.0));
+    format!("n={} 平均={} 最小={} 最大={}", s.count(), ms(s.mean_us()), ms(s.min_us()), ms(s.max_us()))
 }
 
 /// LVGLの性能モニタ（FPS・CPU使用率）の表示・非表示を、`SHOW_DEMO_TAG` に合わせる。
