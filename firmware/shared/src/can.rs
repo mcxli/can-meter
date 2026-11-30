@@ -35,6 +35,32 @@ pub struct CanFrame {
 }
 
 impl CanFrame {
+    /// ドライバーから受け取った値で作る。DLCは受信したままの値を残す（ログ形式の仕様。9〜15も区別する）。
+    /// データは、DLC分（8が上限。リモートフレームは0）だけ写し、足りない分は0で埋める。
+    pub fn from_raw(id: u32, extended: bool, remote: bool, dlc: u16, data: &[u8]) -> Self {
+        let kind = if remote {
+            FrameKind::Remote
+        } else {
+            FrameKind::Data
+        };
+        let mut buf = [0u8; 8];
+        if kind == FrameKind::Data {
+            let n = usize::from(dlc).min(8).min(data.len());
+            buf[..n].copy_from_slice(&data[..n]);
+        }
+        Self {
+            id,
+            format: if extended {
+                IdFormat::Extended
+            } else {
+                IdFormat::Standard
+            },
+            kind,
+            dlc: u8::try_from(dlc).unwrap_or(u8::MAX),
+            data: buf,
+        }
+    }
+
     /// IDの最大値（標準 0x7FF、拡張 0x1FFFFFFF）。
     pub const fn max_id(format: IdFormat) -> u32 {
         match format {
@@ -55,6 +81,18 @@ impl CanFrame {
             FrameKind::Remote | FrameKind::Error => &[],
         }
     }
+}
+
+/// TWAI（CANコントローラー）の mode レジスタの値から、受信専用で動いているかを判定する。
+///
+/// ESP32-S3 の mode レジスタ（`DR_REG_TWAI_BASE`＝0x6002B000、ESP-IDF v5.5.3 の `twai_struct.h`）：
+/// bit0 リセットモード、bit1 Listen-onlyモード、bit2 自己試験モード。
+/// 動作中（リセットモードでない）で、Listen-only が有効、自己試験モードが無効のときだけ `true`。
+pub const fn is_listen_only_running(mode_reg: u32) -> bool {
+    let reset = mode_reg & 0b001 != 0;
+    let listen_only = mode_reg & 0b010 != 0;
+    let self_test = mode_reg & 0b100 != 0;
+    !reset && listen_only && !self_test
 }
 
 #[cfg(test)]
@@ -101,5 +139,56 @@ mod tests {
     fn 範囲外のdlcでもpayloadは境界を越えない() {
         // 不正なフレームでも、payloadがパニックしない
         assert_eq!(frame(FrameKind::Data, 200).payload().len(), 8);
+    }
+
+    #[test]
+    fn ドライバーの値から標準のデータフレームを作る() {
+        let f = CanFrame::from_raw(0x140, false, false, 3, &[1, 2, 3]);
+        assert_eq!(f.id, 0x140);
+        assert_eq!(f.format, IdFormat::Standard);
+        assert_eq!(f.kind, FrameKind::Data);
+        assert_eq!(f.dlc, 3);
+        assert_eq!(f.data, [1, 2, 3, 0, 0, 0, 0, 0]);
+        assert!(f.is_well_formed());
+    }
+
+    #[test]
+    fn 拡張idとリモートフレームを区別する() {
+        let f = CanFrame::from_raw(0x18DA_F110, true, true, 8, &[]);
+        assert_eq!(f.format, IdFormat::Extended);
+        assert_eq!(f.kind, FrameKind::Remote);
+        assert_eq!(f.dlc, 8);
+        assert_eq!(f.data, [0; 8]);
+    }
+
+    #[test]
+    fn dlcは受信したまま残しデータは8バイトまで() {
+        let f = CanFrame::from_raw(0x1, false, false, 15, &[9; 8]);
+        assert_eq!(f.dlc, 15);
+        assert_eq!(f.data, [9; 8]);
+        assert_eq!(f.payload(), &[9; 8]);
+        // ログには、DLC 15 と8バイトのデータが残る
+        assert_eq!(
+            crate::log_format::can_row(1, &f),
+            "1,001,STD,DATA,15,0909090909090909\n"
+        );
+        let g = CanFrame::from_raw(0x1, false, false, 4, &[7, 7]);
+        assert_eq!(g.dlc, 4);
+        assert_eq!(g.data, [7, 7, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn listen_onlyで動作中なら受信専用と判定する() {
+        assert!(is_listen_only_running(0b010));
+        // 受信フィルターのモード（bit3）は、判定に関係しない
+        assert!(is_listen_only_running(0b1010));
+    }
+
+    #[test]
+    fn 通常モード_自己試験_リセット中は受信専用と判定しない() {
+        assert!(!is_listen_only_running(0b000)); // 通常モード（送信・ACKをしうる）
+        assert!(!is_listen_only_running(0b110)); // 自己試験モード
+        assert!(!is_listen_only_running(0b011)); // リセット中（動作していない）
+        assert!(!is_listen_only_running(0b100)); // 自己試験モードのみ
     }
 }

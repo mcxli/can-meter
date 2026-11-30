@@ -94,6 +94,61 @@ pub enum Msg {
     },
 }
 
+/// 送った結果。
+pub enum SendResult {
+    /// キューに入れた
+    Sent,
+    /// キューが満杯で、入れられなかった（捨てた件数には数えない）
+    Full,
+    /// 書き込み側が終了している
+    Closed,
+}
+
+/// 待たずに送り、結果を返す（満杯でも捨てた件数に数えない。送り直したい報告に使う）。
+pub fn try_send(tx: &SyncSender<Msg>, msg: Msg) -> SendResult {
+    match tx.try_send(msg) {
+        Ok(()) => SendResult::Sent,
+        Err(TrySendError::Full(_)) => SendResult::Full,
+        Err(TrySendError::Disconnected(_)) => SendResult::Closed,
+    }
+}
+
+/// 動いている受信側（CAN・GPS・仮データ）の数。記録を止めるとき、書き込み側は、これが0になるまで待ってから閉じる。
+static PRODUCERS: AtomicU32 = AtomicU32::new(0);
+/// 記録を止めるとき、受信側が終わるのを待つ最大の時間。
+const PRODUCER_STOP_WAIT: Duration = Duration::from_millis(1000);
+
+/// 受信側が、自分のキューのあふれで捨てた件数を、捨てた件数（`QUEUE_OVERFLOW` で報告する）に加える。
+pub fn add_dropped(n: u32) {
+    DROPPED.fetch_add(n, Ordering::Relaxed);
+}
+
+/// 受信側が動き始めた（スレッドを起動する前に呼ぶ）。
+pub fn producer_started() {
+    PRODUCERS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 受信側が終わった（最後のデータを送ったあとに呼ぶ）。
+pub fn producer_finished() {
+    PRODUCERS.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// 受信側が動いている間、数に入れる。破棄したとき（スレッドが終わったとき、起動できなかったとき）に数から外す。
+struct ProducerGuard;
+
+impl ProducerGuard {
+    fn new() -> Self {
+        producer_started();
+        Self
+    }
+}
+
+impl Drop for ProducerGuard {
+    fn drop(&mut self) {
+        producer_finished();
+    }
+}
+
 /// 受信側から、待たずに送る。満杯のときは捨てて件数を数える。送れなければ `false`（書き込み側が終了している）。
 pub fn send(tx: &SyncSender<Msg>, msg: Msg) -> bool {
     match tx.try_send(msg) {
@@ -254,6 +309,8 @@ fn writer_loop(rx: Receiver<Msg>, dir: PathBuf, start_us: u64, demo: bool) {
     };
     let mut sync = SyncPolicy::new();
     let mut reported_dropped = 0u32;
+    // 記録を止めるとき、受信側が終わるのを待ちきれなかったか
+    let mut producer_timeout = false;
     let mut failed = false;
 
     // 失敗したら、記録不可を通知し、以降の書き込みは行わない（受信側は、送り続けて捨てられる）
@@ -287,13 +344,24 @@ fn writer_loop(rx: Receiver<Msg>, dir: PathBuf, start_us: u64, demo: bool) {
         let stop = STOP_REQUESTED.load(Ordering::Relaxed);
         if stop {
             set_state(LogState::Stopping);
-            // 残りのデータを書き出す
-            while let Ok(msg) = rx.try_recv() {
-                if !failed {
-                    if let Err(e) = w.handle(msg) {
-                        fail(&mut w, "書き込み", &e);
-                        failed = true;
+            // 受信側が最後のデータを送り終える（終わる）まで、残りのデータを書き出しながら待つ
+            let waited_from = std::time::Instant::now();
+            loop {
+                let timed_out = waited_from.elapsed() >= PRODUCER_STOP_WAIT;
+                producer_timeout = PRODUCERS.load(Ordering::Relaxed) != 0 && timed_out;
+                let producers_done = PRODUCERS.load(Ordering::Relaxed) == 0 || timed_out;
+                match rx.recv_timeout(Duration::from_millis(10)) {
+                    Ok(msg) => {
+                        if !failed {
+                            if let Err(e) = w.handle(msg) {
+                                fail(&mut w, "書き込み", &e);
+                                failed = true;
+                            }
+                        }
                     }
+                    Err(RecvTimeoutError::Timeout) if producers_done => break,
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
             break;
@@ -340,16 +408,37 @@ fn writer_loop(rx: Receiver<Msg>, dir: PathBuf, start_us: u64, demo: bool) {
         }
     }
 
-    // 正常な停止：LOG_STOPを書き、同期して、ファイルを閉じる。失敗したら、停止成功の扱いにしない
-    if !failed {
+    // 正常な停止：LOG_STOPを書き、同期して、ファイルを閉じる。失敗したら、停止成功の扱いにしない。
+    // 受信側が記録不可にした（`set_error`。CANの開始に失敗した等）ときも、正常な停止として扱わない
+    if !failed && state() != LogState::Error {
+        // 止めるまでに捨てた件数のうち、まだ報告していない分を、LOG_STOP の前に残す
+        let dropped = DROPPED.load(Ordering::Relaxed);
+        let mut result = Ok(());
+        if dropped != reported_dropped {
+            let e = Event {
+                t_us: now_us(),
+                kind: EventKind::QueueOverflow,
+                utc: None,
+                dropped: Some(dropped - reported_dropped),
+                detail: "",
+            };
+            result = w.write_event(&e);
+        }
+        // 受信側が終わるのを待ちきれなかったときは、そのことを LOG_STOP に残す（最後のデータが欠けている可能性がある）
+        let detail = if producer_timeout { "producer_timeout" } else { "" };
+        if producer_timeout {
+            log::warn!("記録の停止：受信側が{}ms以内に終わらなかった", PRODUCER_STOP_WAIT.as_millis());
+        }
         let stop_event = Event {
             t_us: now_us(),
             kind: EventKind::LogStop,
             utc: None,
             dropped: None,
-            detail: "",
+            detail,
         };
-        let result = w.write_event(&stop_event).and_then(|()| w.close_all());
+        let result = result
+            .and_then(|()| w.write_event(&stop_event))
+            .and_then(|()| w.close_all());
         match result {
             Ok(()) => {
                 log::info!("ログを正常に停止した");
@@ -366,10 +455,12 @@ fn writer_loop(rx: Receiver<Msg>, dir: PathBuf, start_us: u64, demo: bool) {
 ///
 /// 仮のフレームは、ID `0x100`〜`0x107` を順に使い、データは連番から作る。記録が停止したら終了する。
 pub fn spawn_demo_producer(tx: SyncSender<Msg>) {
+    let guard = ProducerGuard::new();
     let _ = std::thread::Builder::new()
         .name("log_demo".into())
         .stack_size(8 * 1024)
         .spawn(move || {
+            let _guard = guard;
             let mut n: u32 = 0;
             let mut gps_seq: u32 = 0;
             let mut first_gps = true;

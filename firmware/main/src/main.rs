@@ -1,7 +1,13 @@
 use esp_idf_svc::sys::*;
 
+mod can;
 mod logger;
 mod ui;
+
+/// 実車のCANを受信して記録するか（段階6）。`false` のときは、仮データのCAN・GPSを記録する。
+/// `true` にしたときは、GPSの仮データも送らず、保存先の名前に `_DEMO` を付けない。
+/// 画面の表示は、この設定によらず仮データのまま（実データの表示は段階7）。
+const USE_VEHICLE_CAN: bool = false;
 
 fn main() {
     esp_idf_svc::sys::link_patches();
@@ -32,7 +38,24 @@ fn main() {
 
     // SD初期化の完了後に、自動で記録を開始する（GPSの測位や画面の状態を待たない）。
     // CAN・GPSは、実データが来るまで（段階4・6）、仮データを記録する。
-    match logger::start("/sdcard", ui::SHOW_DEMO_TAG) {
+    match logger::start("/sdcard", !USE_VEHICLE_CAN) {
+        Ok(tx) if USE_VEHICLE_CAN => {
+            if let Err(e) = can::spawn_vehicle_can(tx.clone()) {
+                log::error!("{e}");
+                // 原因を補助ログに残してから、記録不可にする（書き込み側は、正常な停止として扱わない）
+                logger::send(
+                    &tx,
+                    logger::Msg::Event {
+                        t_us: logger::now_us(),
+                        kind: shared::log_format::EventKind::CanError,
+                        utc: None,
+                        dropped: None,
+                        detail: e,
+                    },
+                );
+                logger::set_error();
+            }
+        }
         Ok(tx) => logger::spawn_demo_producer(tx),
         Err(e) => {
             log::error!("記録を開始できない: {e}");

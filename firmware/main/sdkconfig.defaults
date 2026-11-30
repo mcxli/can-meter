@@ -52,3 +52,7 @@ CONFIG_EXAMPLE_LVGL_PORT_TASK_STACK_SIZE_KB=16
 
 # FATの長いファイル名（events_001.csv や LOG_0001_DEMO は、8.3形式に収まらない）
 CONFIG_FATFS_LFN_HEAP=y
+
+# CAN（TWAI）：Listen-only でも優勢ビットのエラーフレームを出すことがあるエラッタへの対策（要件 CAN-04）。
+# ESP-IDF の既定でも有効だが、無効にされないよう明示する
+CONFIG_TWAI_ERRATA_FIX_LISTEN_ONLY_DOM=y
