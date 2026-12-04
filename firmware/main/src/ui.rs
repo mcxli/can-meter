@@ -237,10 +237,12 @@ unsafe fn update_segments(segments: &[Segment], lit_now: &mut usize, lit: usize)
     }
     let (from, to) = (lit.min(*lit_now), lit.max(*lit_now));
     for (i, seg) in segments.iter().enumerate().take(to).skip(from) {
-        let c = color(if i < lit { seg.lit } else { seg.unlit });
         if seg.arc {
-            lv_obj_set_style_arc_color(seg.obj, c, LV_PART_MAIN as lv_style_selector_t);
+            // 円弧は、値（0＝点いていない、1＝点いた）で切り替える。色（スタイル）を変えると、部品全体
+            // （メーターの大きさ）を描き直すが、値を変えると、変わった円弧の部分だけを描き直す
+            lv_arc_set_value(seg.obj, i16::from(i < lit));
         } else {
+            let c = color(if i < lit { seg.lit } else { seg.unlit });
             lv_obj_set_style_bg_color(seg.obj, c, 0);
         }
     }
@@ -391,6 +393,28 @@ unsafe fn make_arc(parent: *mut lv_obj_t, x: i32, y: i32, size: i32, width: i32)
         lv_obj_set_style_arc_width(arc, width as lv_coord_t, part as lv_style_selector_t);
         lv_obj_set_style_arc_rounded(arc, false, part as lv_style_selector_t);
     }
+    arc
+}
+
+/// メーターの1ブロックの円弧。背景を点いていない色、値の部分を点いた色にし、値（0か1）で点ける。
+#[allow(clippy::too_many_arguments)]
+unsafe fn segment_arc(
+    parent: *mut lv_obj_t,
+    x: i32,
+    y: i32,
+    size: i32,
+    width: i32,
+    start: i32,
+    end: i32,
+    lit: u32,
+    unlit: u32,
+) -> *mut lv_obj_t {
+    let arc = make_arc(parent, x, y, size, width);
+    lv_arc_set_bg_angles(arc, start as u16, end as u16);
+    lv_arc_set_range(arc, 0, 1);
+    lv_arc_set_value(arc, 0);
+    lv_obj_set_style_arc_color(arc, color(unlit), LV_PART_MAIN as lv_style_selector_t);
+    lv_obj_set_style_arc_color(arc, color(lit), LV_PART_INDICATOR as lv_style_selector_t);
     arc
 }
 
@@ -574,10 +598,7 @@ unsafe fn build_general(p: *mut lv_obj_t, f: &Fonts) -> GeneralPage {
             let start = (ARC_START_DEG + 270 * i as i32 / RPM_SEGMENTS as i32) % 360;
             let end = (ARC_START_DEG + 270 * (i as i32 + 1) / RPM_SEGMENTS as i32 - ARC_SEGMENT_GAP_DEG) % 360;
             let (lit, unlit) = segment_colors(i);
-            let obj = make_arc(p, ARC_X, ARC_Y, ARC_SIZE, ARC_W);
-            lv_arc_set_bg_angles(obj, start as u16, end as u16);
-            lv_obj_set_style_arc_color(obj, color(unlit), LV_PART_MAIN as lv_style_selector_t);
-            lv_obj_set_style_arc_opa(obj, 0, LV_PART_INDICATOR as lv_style_selector_t);
+            let obj = segment_arc(p, ARC_X, ARC_Y, ARC_SIZE, ARC_W, start, end, lit, unlit);
             Segment { obj, lit, unlit, arc: true }
         })
         .collect();
@@ -685,12 +706,9 @@ unsafe fn build_temp_gauge(
             } else {
                 (BLUE, BLUE_DARK)
             };
-            let obj = make_arc(p, x, y, TEMP_ARC_SIZE, TEMP_ARC_W);
             let start = temp_to_deg(scale, from) % 360;
             let end = (temp_to_deg(scale, to) - ARC_SEGMENT_GAP_DEG) % 360;
-            lv_arc_set_bg_angles(obj, start as u16, end as u16);
-            lv_obj_set_style_arc_color(obj, color(unlit), LV_PART_MAIN as lv_style_selector_t);
-            lv_obj_set_style_arc_opa(obj, 0, LV_PART_INDICATOR as lv_style_selector_t);
+            let obj = segment_arc(p, x, y, TEMP_ARC_SIZE, TEMP_ARC_W, start, end, lit, unlit);
             Segment { obj, lit, unlit, arc: true }
         })
         .collect();
