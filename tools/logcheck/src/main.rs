@@ -87,6 +87,31 @@ fn main() -> ExitCode {
     for (k, v) in &r.decoded {
         println!("  {k}: 最小 {} 〜 最大 {}（{}件）", v.min, v.max, v.n);
     }
+    println!(
+        "\nギアの生の値（0x141 のバイト6の下位4ビット。候補）ごとの件数と、最初・最後に出た時刻"
+    );
+    if r.gear_raw.is_empty() {
+        println!("  （ギアの値を読めたフレームなし。0x141 がないか、DLC が短い）");
+    }
+    for (v, s) in &r.gear_raw {
+        println!(
+            "  {v:>2}: {}件（{:.1}秒〜{:.1}秒）",
+            s.count,
+            s.first_us as f64 / 1e6,
+            s.last_us as f64 / 1e6
+        );
+    }
+    if !r.gear_changes.is_empty() {
+        const SHOW: usize = 100;
+        println!(
+            "\nギアの生の値が変わった時刻（{}回。先頭{}回まで）。ギアを選んだ順番・時刻と見比べる",
+            r.gear_changes.len(),
+            SHOW
+        );
+        for (t, v) in r.gear_changes.iter().take(SHOW) {
+            println!("  {:>8.1}秒: {v}", *t as f64 / 1e6);
+        }
+    }
     if r.errors.is_empty() {
         println!("\n形式の誤り: なし");
         ExitCode::SUCCESS
