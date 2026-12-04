@@ -9,6 +9,7 @@ use shared::log_format::{
     can_row, event_row, gps_row, Event, EventKind, GpsRecord, Utc, CAN_HEADER, EVENTS_HEADER, GPS_HEADER,
 };
 use shared::log_policy::{file_name, next_session_dir, LogKind, Rotator, SyncPolicy};
+use shared::overflow::OverflowReporter;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
@@ -115,6 +116,11 @@ pub fn try_send(tx: &SyncSender<Msg>, msg: Msg) -> SendResult {
 
 /// 動いている受信側（CAN・GPS・仮データ）の数。記録を止めるとき、書き込み側は、これが0になるまで待ってから閉じる。
 static PRODUCERS: AtomicU32 = AtomicU32::new(0);
+/// キューあふれの報告：捨てた件数が増えない状態がこの時間続いたら、1件にまとめて報告する [us]。
+const OVERFLOW_QUIET_US: u64 = 200_000;
+/// キューあふれの報告：長く続くあふれも、始まりからこの時間たったら報告する [us]。
+const OVERFLOW_MAX_US: u64 = 1_000_000;
+
 /// 記録を止めるとき、受信側が終わるのを待つ最大の時間。
 const PRODUCER_STOP_WAIT: Duration = Duration::from_millis(1000);
 
@@ -308,7 +314,8 @@ fn writer_loop(rx: Receiver<Msg>, dir: PathBuf, start_us: u64, demo: bool) {
         events: KindWriter::new(LogKind::Events, EVENTS_HEADER, dir, start_us),
     };
     let mut sync = SyncPolicy::new();
-    let mut reported_dropped = 0u32;
+    // キューあふれは、1回のあふれを1件にまとめて報告する（増えない状態が200ms続いたら。長く続くときは1秒ごと）
+    let mut overflow = OverflowReporter::new(OVERFLOW_QUIET_US, OVERFLOW_MAX_US);
     // 記録を止めるとき、受信側が終わるのを待ちきれなかったか
     let mut producer_timeout = false;
     let mut failed = false;
@@ -382,16 +389,16 @@ fn writer_loop(rx: Receiver<Msg>, dir: PathBuf, start_us: u64, demo: bool) {
             continue;
         }
         // キューあふれの検出件数を、補助ログに残す
-        let dropped = DROPPED.load(Ordering::Relaxed);
-        if dropped != reported_dropped {
-            let lost = dropped - reported_dropped;
-            reported_dropped = dropped;
+        let now = now_us();
+        if let Some(rep) = overflow.observe(now, DROPPED.load(Ordering::Relaxed)) {
+            log::warn!("キューあふれ: {}件を捨てた（{}us から）", rep.lost, rep.start_us);
+            let detail = format!("start_us={}", rep.start_us);
             let e = Event {
-                t_us: now_us(),
+                t_us: now,
                 kind: EventKind::QueueOverflow,
                 utc: None,
-                dropped: Some(lost),
-                detail: "",
+                dropped: Some(rep.lost),
+                detail: &detail,
             };
             if let Err(err) = w.write_event(&e) {
                 fail(&mut w, "QUEUE_OVERFLOW", &err);
@@ -412,15 +419,17 @@ fn writer_loop(rx: Receiver<Msg>, dir: PathBuf, start_us: u64, demo: bool) {
     // 受信側が記録不可にした（`set_error`。CANの開始に失敗した等）ときも、正常な停止として扱わない
     if !failed && state() != LogState::Error {
         // 止めるまでに捨てた件数のうち、まだ報告していない分を、LOG_STOP の前に残す
-        let dropped = DROPPED.load(Ordering::Relaxed);
+        let now = now_us();
         let mut result = Ok(());
-        if dropped != reported_dropped {
+        if let Some(rep) = overflow.flush(now, DROPPED.load(Ordering::Relaxed)) {
+            log::warn!("キューあふれ: {}件を捨てた（{}us から）", rep.lost, rep.start_us);
+            let detail = format!("start_us={}", rep.start_us);
             let e = Event {
-                t_us: now_us(),
+                t_us: now,
                 kind: EventKind::QueueOverflow,
                 utc: None,
-                dropped: Some(dropped - reported_dropped),
-                detail: "",
+                dropped: Some(rep.lost),
+                detail: &detail,
             };
             result = w.write_event(&e);
         }
