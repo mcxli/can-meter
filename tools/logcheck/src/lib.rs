@@ -104,6 +104,62 @@ impl Range {
     }
 }
 
+/// 回転数 ÷ 車速の比（1km/hあたりの回転数）の分布。ギアの推定に使う各ギアの比を、実車のログから決めるため。
+///
+/// 車速のフレームが来るたびに、直前 `FRESH_US` 以内の回転数・クラッチと組み合わせる。車速 `MIN_SPEED` km/h 以上、
+/// 回転数 `MIN_RPM` 以上、クラッチを踏んでいない（候補の値で `false`）ときだけ数える。比は整数に丸める。
+#[derive(Debug, Clone, Default)]
+pub struct RatioCollector {
+    last_rpm: Option<(u64, u16)>,
+    last_clutch: Option<(u64, bool)>,
+    /// 比（整数）ごとの件数
+    pub bins: BTreeMap<u32, u64>,
+    pub samples: u64,
+}
+
+impl RatioCollector {
+    const FRESH_US: u64 = 100_000;
+    const MIN_SPEED: u16 = 10;
+    const MIN_RPM: u16 = 1000;
+
+    pub fn add(&mut self, t_us: u64, d: &Decoded) {
+        if let Some(rpm) = d.rpm {
+            self.last_rpm = Some((t_us, rpm));
+        }
+        if let Some(c) = d.clutch_pressed {
+            self.last_clutch = Some((t_us, c));
+        }
+        let Some(speed) = d.speed_kmh else { return };
+        // 車速の時刻以前で、直前 FRESH_US 以内の値だけを使う（時刻が逆転したログで、あとの値を使わない）
+        let fresh = |t: u64| t <= t_us && t_us - t <= Self::FRESH_US;
+        let Some((t_rpm, rpm)) = self.last_rpm else {
+            return;
+        };
+        let Some((t_clutch, pressed)) = self.last_clutch else {
+            return;
+        };
+        if !fresh(t_rpm) || !fresh(t_clutch) || pressed {
+            return;
+        }
+        if speed < Self::MIN_SPEED || rpm < Self::MIN_RPM {
+            return;
+        }
+        let ratio = (f64::from(rpm) / f64::from(speed)).round() as u32;
+        *self.bins.entry(ratio).or_default() += 1;
+        self.samples += 1;
+    }
+
+    /// 件数が全体の `min_share`（例 0.02）以上の比を、比の小さい順に返す。
+    pub fn peaks(&self, min_share: f64) -> Vec<(u32, u64)> {
+        let total = self.samples.max(1) as f64;
+        self.bins
+            .iter()
+            .filter(|(_, &n)| n as f64 / total >= min_share)
+            .map(|(&k, &n)| (k, n))
+            .collect()
+    }
+}
+
 /// ログ全体の確認結果。
 #[derive(Debug, Clone, Default)]
 pub struct Report {
@@ -118,6 +174,7 @@ pub struct Report {
     pub events: BTreeMap<String, u64>,
     pub dropped_total: u64,
     pub decoded: BTreeMap<&'static str, Range>,
+    pub ratios: RatioCollector,
     pub errors: Vec<LineError>,
 }
 
@@ -179,7 +236,9 @@ impl Report {
                     }
                     s.count += 1;
                     s.last_us = t;
-                    self.add_decoded(&decode(&f));
+                    let d = decode(&f);
+                    self.add_decoded(&d);
+                    self.ratios.add(t, &d);
                 }
                 Err(m) => self.errors.push(LineError {
                     file: file.into(),
@@ -310,5 +369,58 @@ mod tests {
         r.add_events("e", "t_us,event,utc,dropped,detail\n1,LOG_START,,,source=DEMO\n2,QUEUE_OVERFLOW,,52,\n3,QUEUE_OVERFLOW,,8,\"a,b\"\n4,LOG_STOP,,,\n");
         assert_eq!(r.dropped_total, 60);
         assert_eq!(r.events["LOG_STOP"], 1);
+    }
+
+    fn can_text(rows: &[&str]) -> String {
+        let mut t = String::from(CAN_HEADER);
+        for r in rows {
+            t.push_str(r);
+            t.push('\n');
+        }
+        t
+    }
+
+    #[test]
+    fn 回転数と車速の比を数える() {
+        // 0x140：回転数 3060（バイト2〜3、下位14ビット＝0x0BF4 → LE で F4 0B）、クラッチを踏んでいない（バイト1の最上位0）
+        // 0xD1：車速 60 km/h（LE16 × 0.015694 → 3823 ＝ 0x0EEF → EF 0E）
+        let text = can_text(&["1000,140,STD,DATA,4,0000F40B", "2000,0D1,STD,DATA,2,EF0E"]);
+        let mut r = Report::default();
+        r.add_can("can", &text);
+        assert_eq!(r.ratios.samples, 1);
+        assert_eq!(r.ratios.peaks(0.02), vec![(51, 1)]);
+    }
+
+    #[test]
+    fn クラッチを踏んでいるときと古い回転数は数えない() {
+        let text = can_text(&[
+            "1000,140,STD,DATA,4,0080F40B", // クラッチを踏んでいる
+            "2000,0D1,STD,DATA,2,EF0E",
+            "3000,140,STD,DATA,4,0000F40B",
+            "200000,0D1,STD,DATA,2,EF0E", // 回転数が197ms前で古い
+        ]);
+        let mut r = Report::default();
+        r.add_can("can", &text);
+        assert_eq!(r.ratios.samples, 0);
+    }
+
+    #[test]
+    fn 車速よりあとの回転数は使わない() {
+        let text = can_text(&[
+            "60000,140,STD,DATA,4,0000F40B", // 車速より50msあと（時刻が逆転したログ）
+            "10000,0D1,STD,DATA,2,EF0E",
+        ]);
+        let mut r = Report::default();
+        r.add_can("can", &text);
+        assert_eq!(r.ratios.samples, 0);
+    }
+
+    #[test]
+    fn ちょうど指定の割合の比を含める() {
+        let mut c = RatioCollector::default();
+        c.bins.insert(50, 7);
+        c.bins.insert(60, 93);
+        c.samples = 100;
+        assert_eq!(c.peaks(0.07), vec![(50, 7), (60, 93)]);
     }
 }

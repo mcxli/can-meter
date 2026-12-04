@@ -87,6 +87,20 @@ fn main() -> ExitCode {
     for (k, v) in &r.decoded {
         println!("  {k}: 最小 {} 〜 最大 {}（{}件）", v.min, v.max, v.n);
     }
+    println!(
+        "\n回転数 ÷ 車速の比（1km/hあたりの回転数。車速10km/h以上・回転数1000rpm以上・クラッチを踏んでいないとき。候補の値から計算）"
+    );
+    if r.ratios.samples == 0 {
+        println!("  （対象のデータなし）");
+    } else {
+        println!(
+            "  {}件のうち、2%以上の比（ギアごとに山ができる）",
+            r.ratios.samples
+        );
+        for (k, n) in r.ratios.peaks(0.02) {
+            println!("  {k:>4}: {n}件");
+        }
+    }
     if r.errors.is_empty() {
         println!("\n形式の誤り: なし");
         ExitCode::SUCCESS

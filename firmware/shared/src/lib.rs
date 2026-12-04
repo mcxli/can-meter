@@ -7,6 +7,7 @@ pub mod can;
 pub mod can_errors;
 pub mod decode;
 pub mod demo;
+pub mod gear;
 pub mod latency;
 pub mod log_format;
 pub mod log_policy;
