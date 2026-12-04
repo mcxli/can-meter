@@ -56,3 +56,6 @@ CONFIG_FATFS_LFN_HEAP=y
 # CAN（TWAI）：Listen-only でも優勢ビットのエラーフレームを出すことがあるエラッタへの対策（要件 CAN-04）。
 # ESP-IDF の既定でも有効だが、無効にされないよう明示する
 CONFIG_TWAI_ERRATA_FIX_LISTEN_ONLY_DOM=y
+
+# 描画を速くするため、C（LVGL・ESP-IDF）を速さ優先（-O2）でコンパイルする（既定はサイズ優先の -Os）
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
