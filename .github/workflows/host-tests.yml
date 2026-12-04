@@ -1,0 +1,35 @@
+# ホストで動かせるテスト（firmware/shared と tools/logcheck）を、プッシュとプルリクエストのたびに実行する。
+# firmware/main は対象が ESP32-S3 のため、ここでは扱わない（Mac で cargo build して確かめる）。
+name: host-tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        crate: [firmware/shared, tools/logcheck]
+    defaults:
+      run:
+        working-directory: ${{ matrix.crate }}
+    steps:
+      # actions/checkout v7.0.1（タグが付け替えられても中身が変わらないよう、コミットで固定する）
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Rust（stable）を入れる
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+      - name: 書式の確認
+        run: cargo fmt --check
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: テスト
+        run: cargo test

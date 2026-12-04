@@ -56,6 +56,8 @@ tools/           CSV確認・CANログ再生等の補助ツール
 
 **ロジックは `firmware/shared` に置き、ホストで `cargo test` により検証する。** `firmware/main` は画面（LVGL）とハードウェアの処理を持ち、`shared` を呼ぶ。`firmware/main` は対象がESP32-S3で `cargo test` を動かせないため、テストが必要なロジックを `main` に直接書かない。
 
+GitHub では、プッシュ（master）とプルリクエストのたびに、`firmware/shared` と `tools/logcheck` の書式の確認（`cargo fmt --check`）・clippy（警告をエラーとして扱う）・`cargo test` を実行する（`.github/workflows/host-tests.yml`）。`firmware/main` のビルドは、この中に含めない（ESP-IDF の環境が必要なため、Mac で確かめる）。
+
 ## 各段階で残す記録
 
 - 実施日、対象機器、ファームウェアの版。
