@@ -17,9 +17,11 @@
 //! 端子：ESP32-S3-Touch-LCD-4.3B の CAN（TX=GPIO15、RX=GPIO16。Waveshare公式サンプル `07_TWAIreceive` の値）。
 
 use crate::logger::{self, Msg};
+use crate::vehicle_state;
 use esp_idf_svc::sys::*;
 use shared::can::{is_listen_only_running, CanFrame};
 use shared::can_errors::{CanErrorCounter, CanErrorKind};
+use shared::decode::{apply, decode};
 use shared::log_format::EventKind;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
@@ -129,10 +131,12 @@ unsafe extern "C" fn on_state_change(
 // 無効なビルドでは、この定数がバインディングに生成されないため、コンパイルが通らない。
 const _: () = assert!(CONFIG_TWAI_ERRATA_FIX_LISTEN_ONLY_DOM == 1);
 
-/// CANの受信を始め、受信したフレームを `tx` へ送るスレッドを起動する。
+/// CANの受信を始め、受信したフレームを復号の候補で共有の車両データへ入れ（画面に出す）、
+/// 記録中は `tx` へも送るスレッドを起動する。`tx` が `None`（SDが使えない）ときは、表示だけを行う。
 ///
-/// 記録が止まる（`Recording` でなくなる）か、書き込み側が終了したら、受信を止めて終わる。
-pub fn spawn_vehicle_can(tx: SyncSender<Msg>) -> Result<(), String> {
+/// 記録が止まっても（「記録停止」、書き込みの失敗）、受信と表示は続ける（要件 PWR-05・TEST-08）。
+/// 記録が止まったときは、最後のエラーの報告を渡してから、`tx` を手放す。
+pub fn spawn_vehicle_can(tx: Option<SyncSender<Msg>>) -> Result<(), String> {
     let queue = unsafe {
         xQueueGenericCreate(RX_QUEUE_LEN, core::mem::size_of::<RxItem>() as u32, QUEUE_TYPE_BASE)
     };
@@ -188,16 +192,18 @@ pub fn spawn_vehicle_can(tx: SyncSender<Msg>) -> Result<(), String> {
     );
 
     let node_addr = node as usize;
-    logger::producer_started();
+    let logging = tx.is_some();
+    if logging {
+        logger::producer_started();
+    }
     let spawned = std::thread::Builder::new()
         .name("can_rx".into())
         .stack_size(8 * 1024)
-        .spawn(move || {
-            receive_loop(node_addr as twai_node_handle_t, tx);
-            logger::producer_finished();
-        });
+        .spawn(move || receive_loop(node_addr as twai_node_handle_t, tx));
     if let Err(e) = spawned {
-        logger::producer_finished();
+        if logging {
+            logger::producer_finished();
+        }
         unsafe {
             twai_node_disable(node);
             twai_node_delete(node);
@@ -207,22 +213,37 @@ pub fn spawn_vehicle_can(tx: SyncSender<Msg>) -> Result<(), String> {
     Ok(())
 }
 
-fn receive_loop(node: twai_node_handle_t, tx: SyncSender<Msg>) {
+fn receive_loop(_node: twai_node_handle_t, mut tx: Option<SyncSender<Msg>>) {
     let queue = RX_QUEUE.load(Ordering::Relaxed);
     let timeout = RECEIVE_TIMEOUT_MS * configTICK_RATE_HZ / 1000;
     let mut errors = CanErrorCounter::new(logger::now_us(), ERROR_REPORT_US);
     let mut received: u64 = 0;
+    let mut logged: u64 = 0;
     let mut max_dlc: u16 = 0;
-    let mut stopped_by_writer = false;
-    while logger::state() == logger::LogState::Recording {
+    // 受信は止めない（記録が止まっても、表示を続ける）。ノードは、電源が切れるまで使い続ける
+    loop {
+        // 記録が止まった（または書き込み側が終了した）ら、その時点でキューにあるフレーム（記録中に受信した分）を
+        // ログへ渡してから、ログへの送り先を手放す。それ以降に受信したフレームは、表示だけに使う
+        if tx.is_some() && logger::state() != logger::LogState::Recording {
+            let mut item = RxItem::default();
+            while unsafe { xQueueReceive(queue, &mut item as *mut RxItem as *mut c_void, 0) } == 1 {
+                let f = CanFrame::from_raw(item.id, item.extended, item.remote, item.dlc, &item.data);
+                apply(&decode(&f), &mut vehicle_state::lock(), item.t_us as u64 / 1000);
+                received += 1;
+                if let Some(t) = &tx {
+                    logger::send(t, Msg::Can(item.t_us as u64, f));
+                    logged += 1;
+                }
+            }
+            finish_logging(&mut tx, &mut errors, logged);
+        }
         let mut item = RxItem::default();
         let got = unsafe { xQueueReceive(queue, &mut item as *mut RxItem as *mut c_void, timeout) };
         if got == 1 {
             let f = CanFrame::from_raw(item.id, item.extended, item.remote, item.dlc, &item.data);
-            if !logger::send(&tx, Msg::Can(item.t_us as u64, f)) {
-                stopped_by_writer = true;
-                break;
-            }
+            // 復号の候補で、画面に出す値を更新する（候補の値。実車で照合するまで確定ではない）
+            let d = decode(&f);
+            apply(&d, &mut vehicle_state::lock(), item.t_us as u64 / 1000);
             received += 1;
             if received == 1 {
                 log::info!("CAN: 最初のフレームを受信した（ID 0x{:X}）", f.id);
@@ -231,32 +252,43 @@ fn receive_loop(node: twai_node_handle_t, tx: SyncSender<Msg>) {
                 log::warn!("CAN: DLCが8を超えるフレームを受信した（ID 0x{:X}、DLC {}）", f.id, item.dlc);
             }
             max_dlc = max_dlc.max(item.dlc);
+            if let Some(t) = &tx {
+                if logger::send(t, Msg::Can(item.t_us as u64, f)) {
+                    logged += 1;
+                } else {
+                    finish_logging(&mut tx, &mut errors, logged);
+                }
+            }
         }
         move_isr_counts(&mut errors);
         if let Some(detail) = errors.take_report(logger::now_us()) {
-            if !report_error(&tx, &mut errors, detail) {
-                stopped_by_writer = true;
-                break;
+            match &tx {
+                Some(_) => {
+                    if !report_error(tx.as_ref().unwrap(), &mut errors, detail) {
+                        finish_logging(&mut tx, &mut errors, logged);
+                    }
+                }
+                // 記録していないときは、デバッグログにだけ出す
+                None => log::warn!("CAN: {detail}"),
             }
         }
     }
-    // 先に受信を止めて、割り込みが新しいフレームを入れないようにしてから、残りを渡す
-    unsafe { twai_node_disable(node) };
-    if !stopped_by_writer {
-        let mut item = RxItem::default();
-        while unsafe { xQueueReceive(queue, &mut item as *mut RxItem as *mut c_void, 0) } == 1 {
-            let f = CanFrame::from_raw(item.id, item.extended, item.remote, item.dlc, &item.data);
-            logger::send(&tx, Msg::Can(item.t_us as u64, f));
-            received += 1;
-        }
-        move_isr_counts(&mut errors);
-        // 最後の報告は、次の機会がないため、書き込み側が受け取るまで少し送り直す
-        if let Some(detail) = errors.take_pending() {
-            send_final_report(&tx, detail);
-        }
+}
+
+/// 記録が止まったときに、最後の報告のあとに数えた通知を渡し、ログへの送り先を手放す。
+/// 書き込み側は、これ（`producer_finished`）を待ってからログを閉じる。
+fn finish_logging(tx: &mut Option<SyncSender<Msg>>, errors: &mut CanErrorCounter, logged: u64) {
+    let Some(t) = tx.take() else { return };
+    move_isr_counts(errors);
+    // 最後の報告は、次の機会がないため、書き込み側が受け取るまで少し送り直す
+    if let Some(detail) = errors.take_pending() {
+        send_final_report(&t, detail);
     }
-    unsafe { twai_node_delete(node) };
-    log::info!("CAN: 受信を止めた（受信したフレーム {received} 件、最大のDLC {max_dlc}）");
+    drop(t);
+    logger::producer_finished();
+    log::info!(
+        "CAN: 記録への送信を止めた（記録へ送ったフレーム {logged} 件。あふれで捨てた分を含む）。受信と表示は続ける"
+    );
 }
 
 /// 止めるときの最後のエラーの報告を、書き込み側が受け取るまで送り直す（最大で約200ms）。
