@@ -10,6 +10,7 @@ pub mod demo;
 pub mod latency;
 pub mod log_format;
 pub mod log_policy;
+pub mod overflow;
 pub mod reading;
 pub mod shift_notice;
 pub mod vehicle;
