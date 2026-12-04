@@ -1,6 +1,6 @@
 //! メーター画面（総合・温度重視・レース・GPS）。LVGLのC APIを `unsafe` で呼ぶ。
 //!
-//! 表示するデータは `shared` の仮データ生成（`DemoGenerator`）から得る。
+//! 表示するデータは、仮データ（`shared` の `DemoGenerator`）か、実車のCAN（`vehicle_state`。`USE_VEHICLE_CAN`）から得る。
 //! 値の判定（無効値の「--」、回転数通知）は `shared` のロジックに任せ、ここでは描画だけを行う。
 //! LVGLのAPIはスレッドセーフではないため、呼び出し側が `lvgl_port_lock` を保持した状態で使う
 //! （タイマー・イベントのコールバックはLVGLのタスク内で実行されるため、ロック済み）。
@@ -13,6 +13,7 @@ use shared::vehicle::{
     format_degrees, format_time, value_or_dash, Limits, VehicleData, VehicleSnapshot,
 };
 use crate::logger::LogState;
+use crate::vehicle_state;
 use std::ffi::{c_void, CStr, CString};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -51,8 +52,8 @@ const NOTICE_BLINK_MS: u32 = 400;
 
 /// 仮データで動作していることを画面に出す（右上のタグ。タップで仮データの種類を切り替える）。
 /// 右下のFPS・CPU使用率（LVGLの性能モニタ）も、これが `true` のときだけ表示する。
-/// 実データに切り替えるとき（段階7）は `false` にする。
-pub const SHOW_DEMO_TAG: bool = true;
+/// 実車のCANを表示するとき（`USE_VEHICLE_CAN`）は、消す。
+pub const SHOW_DEMO_TAG: bool = !crate::USE_VEHICLE_CAN;
 
 const PAGE_COUNT: usize = 4;
 const PAGE_GENERAL: usize = 0;
@@ -478,7 +479,7 @@ pub unsafe fn build_screens() {
         race,
         gps,
         data: VehicleData::default(),
-        generator: DemoGenerator::new(DemoMode::Sweep, u64::from(lv_tick_get())),
+        generator: DemoGenerator::new(DemoMode::Sweep, vehicle_state::now_ms()),
         notice: ShiftNotice::new(notice_cfg),
         gear_applied: [None; 2],
         perf_monitor_applied: false,
@@ -787,7 +788,7 @@ unsafe fn apply_log_state(ui: &mut Ui) {
 /// 右上のタグが押された：仮データの種類を、次へ切り替える（無効値・異常値・更新停止の表示確認用）。
 unsafe extern "C" fn on_demo_tag(_e: *mut lv_event_t) {
     if let Some(ui) = UI.lock().unwrap().as_mut() {
-        ui.generator = DemoGenerator::new(ui.generator.mode().next(), u64::from(lv_tick_get()));
+        ui.generator = DemoGenerator::new(ui.generator.mode().next(), vehicle_state::now_ms());
         ui.data = VehicleData::default(); // 前の種類の値を引き継がない
         update_demo_tag(ui);
     }
@@ -797,7 +798,8 @@ unsafe extern "C" fn on_demo_tag(_e: *mut lv_event_t) {
 unsafe extern "C" fn on_timer(_timer: *mut lv_timer_t) {
     let mut guard = UI.lock().unwrap();
     let Some(ui) = guard.as_mut() else { return };
-    let now_ms = u64::from(lv_tick_get());
+    // 時刻は、CANの受信スレッドと同じ（起動からの経過時間。`vehicle_state::now_ms`）
+    let now_ms = vehicle_state::now_ms();
     // 表示遅延：この処理で値を受け取った時刻（仮データでは、ここで生成する）
     let received_us = esp_timer_get_time() as u64;
     // 画面の更新の実際の間隔（CANの値が、画面の処理に取り込まれるまでの待ちの上限に当たる）
@@ -814,8 +816,13 @@ unsafe extern "C" fn on_timer(_timer: *mut lv_timer_t) {
             ui.latency_total.add(latency);
         }
     }
-    ui.generator.tick(now_ms, &mut ui.data);
-    let snap = ui.data.snapshot(now_ms, &Limits::provisional());
+    // 実車のCANなら、受信スレッドが入れた値を読む。仮データなら、ここで作る
+    let snap = if crate::USE_VEHICLE_CAN {
+        vehicle_state::lock().snapshot(now_ms, &Limits::provisional())
+    } else {
+        ui.generator.tick(now_ms, &mut ui.data);
+        ui.data.snapshot(now_ms, &Limits::provisional())
+    };
 
     apply_log_state(ui);
     if !ui.perf_monitor_applied {
@@ -856,18 +863,17 @@ unsafe extern "C" fn on_timer(_timer: *mut lv_timer_t) {
     }
     if report_due {
         ui.latency_reported_us = received_us;
-        if SHOW_DEMO_TAG {
-            log::info!(
-                "表示遅延 直近: {} / 累計: {}",
-                latency_summary(&ui.latency_window),
-                latency_summary(&ui.latency_total)
-            );
-            log::info!(
-                "更新の間隔 直近: {} / 累計: {}",
-                latency_summary(&ui.interval_window),
-                latency_summary(&ui.interval_total)
-            );
-        }
+        // 実車のCANでも測れるよう、仮データかどうかによらず出す（段階8の判定に使う）
+        log::info!(
+            "表示遅延 直近: {} / 累計: {}",
+            latency_summary(&ui.latency_window),
+            latency_summary(&ui.latency_total)
+        );
+        log::info!(
+            "更新の間隔 直近: {} / 累計: {}",
+            latency_summary(&ui.interval_window),
+            latency_summary(&ui.interval_total)
+        );
         ui.latency_window = LatencyStats::new();
         ui.interval_window = LatencyStats::new();
     }

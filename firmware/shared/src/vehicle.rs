@@ -110,6 +110,19 @@ pub struct VehicleSnapshot {
 }
 
 impl VehicleData {
+    /// すべて未受信の状態（`Default` と同じ。`static` に置くため `const`）。
+    pub const fn new() -> Self {
+        Self {
+            rpm: Reading::new(),
+            speed_kmh: Reading::new(),
+            water_temp_c: Reading::new(),
+            oil_temp_c: Reading::new(),
+            accel_pct: Reading::new(),
+            gear: Reading::new(),
+            gps: Reading::new(),
+        }
+    }
+
     /// 現在時刻で有効な値だけを取り出す。範囲外の値は無効にする（異常値を表示しない）。
     pub fn snapshot(&self, now_ms: u64, limits: &Limits) -> VehicleSnapshot {
         let t = limits.timeout_ms;
@@ -371,5 +384,16 @@ mod tests {
         let s = d.snapshot(0, &limits());
         assert_eq!(value_or_dash(s.speed_kmh), "0");
         assert_eq!(value_or_dash(s.rpm), "--");
+    }
+
+    #[test]
+    fn newはすべて未受信() {
+        let s = VehicleData::new().snapshot(0, &Limits::provisional());
+        assert_eq!(
+            s,
+            VehicleData::default().snapshot(0, &Limits::provisional())
+        );
+        assert_eq!(s.rpm, None);
+        assert_eq!(s.gps, None);
     }
 }
