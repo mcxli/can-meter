@@ -104,6 +104,15 @@ impl Range {
     }
 }
 
+/// ギアの生の値（0x141 のバイト6の下位4ビット。候補）ごとの件数と、最初・最後に出た時刻。
+/// 実車で1〜6速・N・Rを順に選んだログで、値とギアの対応を確かめるため。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GearRawStats {
+    pub count: u64,
+    pub first_us: u64,
+    pub last_us: u64,
+}
+
 /// ログ全体の確認結果。
 #[derive(Debug, Clone, Default)]
 pub struct Report {
@@ -118,6 +127,10 @@ pub struct Report {
     pub events: BTreeMap<String, u64>,
     pub dropped_total: u64,
     pub decoded: BTreeMap<&'static str, Range>,
+    /// ギアの生の値ごとの件数
+    pub gear_raw: BTreeMap<u8, GearRawStats>,
+    /// ギアの生の値が変わった時刻と、変わったあとの値（時系列。同じ値が何度も出ても区別できる）
+    pub gear_changes: Vec<(u64, u8)>,
     pub errors: Vec<LineError>,
 }
 
@@ -179,7 +192,19 @@ impl Report {
                     }
                     s.count += 1;
                     s.last_us = t;
-                    self.add_decoded(&decode(&f));
+                    let d = decode(&f);
+                    self.add_decoded(&d);
+                    if let Some(g) = d.gear_raw {
+                        if self.gear_changes.last().map(|&(_, v)| v) != Some(g) {
+                            self.gear_changes.push((t, g));
+                        }
+                        let s = self.gear_raw.entry(g).or_default();
+                        if s.count == 0 {
+                            s.first_us = t;
+                        }
+                        s.count += 1;
+                        s.last_us = t;
+                    }
                 }
                 Err(m) => self.errors.push(LineError {
                     file: file.into(),
@@ -310,5 +335,33 @@ mod tests {
         r.add_events("e", "t_us,event,utc,dropped,detail\n1,LOG_START,,,source=DEMO\n2,QUEUE_OVERFLOW,,52,\n3,QUEUE_OVERFLOW,,8,\"a,b\"\n4,LOG_STOP,,,\n");
         assert_eq!(r.dropped_total, 60);
         assert_eq!(r.events["LOG_STOP"], 1);
+    }
+
+    #[test]
+    fn ギアの生の値ごとに件数と時刻を数える() {
+        // 0x141：バイト6の下位4ビット（7、7、1の順）
+        let text = format!(
+            "{CAN_HEADER}1000,141,STD,DATA,8,0000000000000700\n2000,141,STD,DATA,8,0000000000001700\n3000,141,STD,DATA,8,0000000000000100\n"
+        );
+        let mut r = Report::default();
+        r.add_can("can", &text);
+        assert_eq!(
+            r.gear_raw[&7],
+            GearRawStats {
+                count: 2,
+                first_us: 1000,
+                last_us: 2000
+            }
+        );
+        assert_eq!(
+            r.gear_raw[&1],
+            GearRawStats {
+                count: 1,
+                first_us: 3000,
+                last_us: 3000
+            }
+        );
+        // 値が変わった時刻の一覧（7 → 1）
+        assert_eq!(r.gear_changes, vec![(1000, 7), (3000, 1)]);
     }
 }
