@@ -8,6 +8,7 @@
 use esp_idf_svc::sys::*;
 use shared::demo::{DemoGenerator, DemoMode};
 use shared::latency::{LatencyProbe, LatencyStats};
+use shared::meter::{gradient3, lit_segments, lit_segments_from, temp_zone, TempZone};
 use shared::shift_notice::{GearDisplay, ShiftNotice, ShiftNoticeConfig};
 use shared::vehicle::{
     format_degrees, format_time, value_or_dash, Limits, VehicleData, VehicleSnapshot,
@@ -31,6 +32,10 @@ const BLUE: u32 = 0x2F6BFF;
 const YELLOW: u32 = 0xFFD23F;
 const GREEN: u32 = 0x35D07F;
 const RED: u32 = 0xE5333A;
+/// メーターの、値が達していないブロックの色（暗い赤・暗い橙・暗い青）
+const RED_DARK: u32 = 0x5C1A1E;
+const ORANGE_DARK: u32 = 0x5E4316;
+const BLUE_DARK: u32 = 0x1C2E5E;
 const GEAR_BRIGHT: u32 = 0xFF3B30;
 const GEAR_DIM: u32 = 0x7A1A16;
 const GEAR_INVALID: u32 = 0x6B7785;
@@ -43,7 +48,6 @@ const ICON_LOCATION: &CStr = c"\u{f1db}";
 const ICON_STOP: &CStr = c"\u{e047}";
 const ICON_WATER_TEMP: &CStr = c"\u{e1ff}";
 const ICON_OIL: &CStr = c"\u{ec15}";
-const ICON_GEAR: &CStr = c"\u{f337}";
 
 // 回転数通知の設定。仮の値（表示確認用。実車の限界回転数やエンジン保護を保証しない）
 const NOTICE_ACTIVATE_RPM: u16 = 7500;
@@ -59,6 +63,12 @@ const PAGE_COUNT: usize = 4;
 const PAGE_GENERAL: usize = 0;
 
 const ACCEL_BAR_W: i32 = 290;
+const ACCEL_BAR_X: i32 = 16;
+const ACCEL_BAR_Y: i32 = 372;
+const ACCEL_BAR_H: i32 = 22;
+/// アクセル開度のバーの1ブロックの幅 [%]、ブロックの数
+const ACCEL_SEGMENT_STEP: u16 = 5;
+const ACCEL_SEGMENTS: usize = 100 / ACCEL_SEGMENT_STEP as usize;
 
 // 回転数メーター（総合画面）の形状（画面上の位置・大きさ）
 const ARC_X: i32 = 16;
@@ -69,7 +79,7 @@ const ARC_R: f32 = ARC_SIZE as f32 / 2.0;
 const ARC_CX: f32 = ARC_X as f32 + ARC_R;
 const ARC_CY: f32 = ARC_Y as f32 + ARC_R;
 const ARC_START_DEG: i32 = 135; // 0rpm（左下）。LVGLの角度は3時方向が0度で時計回り
-const ARC_END_DEG: i32 = 45; // 9000rpm（右下）。270度の範囲
+// 終わりは 135 + 270 = 405 → 45度（9000rpm、右下）。270度の範囲
 const RPM_MAX: i16 = 9000;
 // 赤い帯の開始（仮の値。実車の限界回転数やエンジン保護を保証しない）
 const RPM_REDLINE_FROM: i32 = 7500;
@@ -98,12 +108,20 @@ struct TempScale {
 const WATER_SCALE: TempScale = TempScale { min: 50, max: 130, orange_from: 105, red_from: 115 };
 /// 油温：平常は90〜110℃前後、高負荷で130〜140℃を超えることがある範囲
 const OIL_SCALE: TempScale = TempScale { min: 50, max: 150, orange_from: 115, red_from: 130 };
+/// 温度のメーターの1ブロックの幅 [℃]（色の区切りと範囲の端が、この倍数になるようにする）
+const TEMP_SEGMENT_STEP: i32 = 5;
 
 // レース画面の回転数バー
 const BAR_X: i32 = 16;
 const BAR_Y: i32 = 62;
 const BAR_W: i32 = 768;
 const BAR_H: i32 = 34;
+/// 回転数バーの1ブロックの幅 [rpm]、ブロックの数、ブロックのあいだのすき間 [px]
+const RPM_SEGMENT_STEP: u16 = 250;
+const RPM_SEGMENTS: usize = RPM_MAX as usize / RPM_SEGMENT_STEP as usize;
+const RPM_SEGMENT_GAP: i32 = 2;
+/// 回転数メーター（総合画面）のブロックのあいだのすき間 [度]
+const ARC_SEGMENT_GAP_DEG: i32 = 1;
 
 /// 回転数を、LVGLの円弧の角度（0〜359度）に換算する。
 fn rpm_to_deg(rpm: i32) -> i32 {
@@ -160,30 +178,88 @@ struct NavButton {
 }
 
 struct GeneralPage {
-    rpm_arc: *mut lv_obj_t,
+    /// 回転数メーターのブロック（左下から時計回り）
+    rpm_segments: Vec<Segment>,
+    /// 点いているブロックの数
+    rpm_lit: usize,
     rpm: Txt,
     speed: Txt,
     gear: Txt,
     water: Txt,
     oil: Txt,
+    /// 水温・油温の数字に最後に付けた色
+    water_color: Option<u32>,
+    oil_color: Option<u32>,
     accel: Txt,
-    accel_mask: *mut lv_obj_t,
+    /// アクセル開度のバーのブロック（左から）と、点いているブロックの数
+    accel_segments: Vec<Segment>,
+    accel_lit: usize,
 }
 
 struct TempPage {
     water: Txt,
     oil: Txt,
-    water_needle: Needle,
-    oil_needle: Needle,
+    /// 水温・油温のメーターのブロック（左から）と、点いているブロックの数
+    water_segments: Vec<Segment>,
+    water_lit: usize,
+    oil_segments: Vec<Segment>,
+    oil_lit: usize,
+    /// 水温・油温の数字に最後に付けた色（変わったときだけ更新する）
+    water_color: Option<u32>,
+    oil_color: Option<u32>,
+}
+
+/// 回転数・温度のメーターの1ブロック。
+struct Segment {
+    obj: *mut lv_obj_t,
+    /// 点いたときの色
+    lit: u32,
+    /// 点いていないときの色
+    unlit: u32,
+    /// 円弧（総合画面）か、四角形（レース画面）か。色を付ける部分が違う
+    arc: bool,
+}
+
+/// ブロック i（0始まり）の、点いたときと点いていないときの色。
+fn segment_colors(i: usize) -> (u32, u32) {
+    let red_zone = i as i32 * RPM_SEGMENT_STEP as i32 >= RPM_REDLINE_FROM;
+    if red_zone {
+        (RED, RED_DARK)
+    } else {
+        (CYAN, TRACK)
+    }
+}
+
+/// 点けるブロックの数を `lit` にする（変わったブロックだけ色を変える）。
+unsafe fn update_segments(segments: &[Segment], lit_now: &mut usize, lit: usize) {
+    if lit == *lit_now {
+        return;
+    }
+    let (from, to) = (lit.min(*lit_now), lit.max(*lit_now));
+    for (i, seg) in segments.iter().enumerate().take(to).skip(from) {
+        let c = color(if i < lit { seg.lit } else { seg.unlit });
+        if seg.arc {
+            lv_obj_set_style_arc_color(seg.obj, c, LV_PART_MAIN as lv_style_selector_t);
+        } else {
+            lv_obj_set_style_bg_color(seg.obj, c, 0);
+        }
+    }
+    *lit_now = lit;
 }
 
 struct RacePage {
-    rpm_bar: *mut lv_obj_t,
+    /// 回転数バーのブロック（左から）
+    segments: Vec<Segment>,
+    /// 点いているブロックの数（変わったブロックだけ色を変える）
+    lit: usize,
     rpm: Txt,
     gear: Txt,
     speed: Txt,
     water: Txt,
     oil: Txt,
+    /// 水温・油温の数字に最後に付けた色
+    water_color: Option<u32>,
+    oil_color: Option<u32>,
 }
 
 struct GpsPage {
@@ -316,14 +392,6 @@ unsafe fn make_arc(parent: *mut lv_obj_t, x: i32, y: i32, size: i32, width: i32)
         lv_obj_set_style_arc_rounded(arc, false, part as lv_style_selector_t);
     }
     arc
-}
-
-/// 背景だけを描く円弧（現在値の円弧は透明）。`start`〜`end` 度の範囲を `fg` で塗る。
-unsafe fn band_arc(parent: *mut lv_obj_t, x: i32, y: i32, size: i32, width: i32, start: i32, end: i32, fg: u32) {
-    let arc = make_arc(parent, x, y, size, width);
-    lv_arc_set_bg_angles(arc, start as u16, end as u16);
-    lv_obj_set_style_arc_color(arc, color(fg), LV_PART_MAIN as lv_style_selector_t);
-    lv_obj_set_style_arc_opa(arc, 0, LV_PART_INDICATOR as lv_style_selector_t);
 }
 
 /// 2点を結ぶ線。点の座標は、LVGLが保持し続けるため、解放しない（画面と同じ寿命）。
@@ -499,15 +567,20 @@ pub unsafe fn build_screens() {
 
 /// 総合画面：回転数メーター、車速、ギア、水温、油温、アクセル開度。
 unsafe fn build_general(p: *mut lv_obj_t, f: &Fonts) -> GeneralPage {
-    // 回転数メーター（0〜9000rpm、270度）。下から順に、背景、7500rpm以上の赤い帯、現在値の円弧を重ねる
-    band_arc(p, ARC_X, ARC_Y, ARC_SIZE, ARC_W, ARC_START_DEG, ARC_END_DEG, TRACK);
-    band_arc(p, ARC_X, ARC_Y, ARC_SIZE, ARC_W, rpm_to_deg(RPM_REDLINE_FROM), ARC_END_DEG, RED);
-    let rpm_arc = make_arc(p, ARC_X, ARC_Y, ARC_SIZE, ARC_W);
-    lv_arc_set_bg_angles(rpm_arc, ARC_START_DEG as u16, ARC_END_DEG as u16);
-    lv_arc_set_range(rpm_arc, 0, RPM_MAX);
-    lv_arc_set_value(rpm_arc, 0);
-    lv_obj_set_style_arc_opa(rpm_arc, 0, LV_PART_MAIN as lv_style_selector_t);
-    lv_obj_set_style_arc_color(rpm_arc, color(CYAN), LV_PART_INDICATOR as lv_style_selector_t);
+    // 回転数メーター（0〜9000rpm、270度）。250rpmごとのブロック（円弧）に分け、回転数に合わせて点ける。
+    // 色はレース画面のバーと同じ（通常の範囲：水色／暗い色、レッドゾーン：赤／暗い赤）
+    let rpm_segments: Vec<Segment> = (0..RPM_SEGMENTS)
+        .map(|i| {
+            let start = (ARC_START_DEG + 270 * i as i32 / RPM_SEGMENTS as i32) % 360;
+            let end = (ARC_START_DEG + 270 * (i as i32 + 1) / RPM_SEGMENTS as i32 - ARC_SEGMENT_GAP_DEG) % 360;
+            let (lit, unlit) = segment_colors(i);
+            let obj = make_arc(p, ARC_X, ARC_Y, ARC_SIZE, ARC_W);
+            lv_arc_set_bg_angles(obj, start as u16, end as u16);
+            lv_obj_set_style_arc_color(obj, color(unlit), LV_PART_MAIN as lv_style_selector_t);
+            lv_obj_set_style_arc_opa(obj, 0, LV_PART_INDICATOR as lv_style_selector_t);
+            Segment { obj, lit, unlit, arc: true }
+        })
+        .collect();
 
     // 目盛り（500rpmごとの線、1000rpmごとに長い線と数字）
     for i in 0..=(RPM_MAX as i32 / 500) {
@@ -533,14 +606,13 @@ unsafe fn build_general(p: *mut lv_obj_t, f: &Fonts) -> GeneralPage {
 
     // 車速
     let speed_tile = rect(p, 330, 44, 230, 150, TILE, 10);
-    let speed = Txt::new(centered_label(speed_tile, c"--", f.num96, WHITE, 0, 14, 230));
+    // 72pxの数字（行の高さ55px）を、96pxのときと同じ縦の中心（y=51付近）に置く
+    let speed = Txt::new(centered_label(speed_tile, c"--", f.num72, WHITE, 0, 24, 230));
     centered_label(speed_tile, c"km/h", f.jp28, TEXT_DIM, 0, 104, 230);
 
-    // ギア
+    // ギア（ラベルとアイコンは付けず、数字だけを大きく出す。128pxの行の高さ99pxを、タイルの縦の中央に置く）
     let gear_tile = rect(p, 570, 44, 214, 150, TILE, 10);
-    label(gear_tile, ICON_GEAR, f.icon36, TEXT_DIM, 44, 6);
-    label(gear_tile, c"ギア", f.jp28, TEXT_DIM, 90, 8);
-    let gear = Txt::new(centered_label(gear_tile, c"--", f.num96, GEAR_INVALID, 0, 56, 214));
+    let gear = Txt::new(centered_label(gear_tile, c"--", f.num128, GEAR_INVALID, 0, 25, 214));
 
     // 水温・油温
     let water_tile = rect(p, 330, 204, 230, 150, TILE, 10);
@@ -554,20 +626,35 @@ unsafe fn build_general(p: *mut lv_obj_t, f: &Fonts) -> GeneralPage {
     let oil = Txt::new(centered_label(oil_tile, c"--", f.num72, ORANGE, 0, 50, 214));
     centered_label(oil_tile, c"°C", f.jp28, TEXT_DIM, 0, 116, 214);
 
-    // アクセル開度：0%青・50%黄・100%赤の固定グラデーションを、実際の開度まで表示する。
-    // 全幅のグラデーションの上に、未充填部分を暗色で覆う（塗り幅の中に全色を圧縮しない）
+    // アクセル開度：5%ごとのブロックに分け、開度に合わせて左から点ける。点いたブロックは、
+    // 0%青・50%黄・100%赤のグラデーションのその位置の色。点いていないブロックは暗い色
     label(p, c"アクセル開度", f.jp20, TEXT_DIM, 16, 344);
     let accel = Txt::new(centered_label(p, c"--", f.jp28, WHITE, 206, 338, 100));
-    let half = ACCEL_BAR_W / 2;
-    let left = rect(p, 16, 372, half, 22, BLUE, 0);
-    lv_obj_set_style_bg_grad_color(left, color(YELLOW), 0);
-    lv_obj_set_style_bg_grad_dir(left, LV_GRAD_DIR_HOR as lv_grad_dir_t, 0);
-    let right = rect(p, 16 + half, 372, half, 22, YELLOW, 0);
-    lv_obj_set_style_bg_grad_color(right, color(RED), 0);
-    lv_obj_set_style_bg_grad_dir(right, LV_GRAD_DIR_HOR as lv_grad_dir_t, 0);
-    let accel_mask = rect(p, 16, 372, ACCEL_BAR_W, 22, TRACK, 0);
+    let accel_segments: Vec<Segment> = (0..ACCEL_SEGMENTS)
+        .map(|i| {
+            let x0 = ACCEL_BAR_X + ACCEL_BAR_W * i as i32 / ACCEL_SEGMENTS as i32;
+            let x1 = ACCEL_BAR_X + ACCEL_BAR_W * (i as i32 + 1) / ACCEL_SEGMENTS as i32;
+            // ブロックの中央の位置の色（i + 0.5 番目。分母を2倍にして整数で計算する）
+            let lit = gradient3(BLUE, YELLOW, RED, 2 * i as u32 + 1, 2 * ACCEL_SEGMENTS as u32);
+            let obj = rect(p, x0, ACCEL_BAR_Y, x1 - x0 - RPM_SEGMENT_GAP, ACCEL_BAR_H, TRACK, 0);
+            Segment { obj, lit, unlit: TRACK, arc: false }
+        })
+        .collect();
 
-    GeneralPage { rpm_arc, rpm, speed, gear, water, oil, accel, accel_mask }
+    GeneralPage {
+        rpm_segments,
+        rpm_lit: 0,
+        rpm,
+        speed,
+        gear,
+        water,
+        oil,
+        water_color: None,
+        oil_color: None,
+        accel,
+        accel_segments,
+        accel_lit: 0,
+    }
 }
 
 /// 温度メーター1つ（半円）。色は、青・橙・赤の3つの帯。針で現在値を示す。
@@ -578,21 +665,35 @@ unsafe fn build_temp_gauge(
     scale: TempScale,
     icon: &CStr,
     title: &CStr,
-) -> (Txt, Needle) {
+) -> (Txt, Vec<Segment>) {
     // 見出し（アイコンと名前）
     label(p, icon, f.icon36, TEXT_DIM, cx - 72, 50);
     label(p, title, f.jp28, WHITE, cx - 26, 52);
 
-    // 色分けの帯（半円の上半分）
+    // 半円（上半分）を TEMP_SEGMENT_STEP ℃ごとのブロックに分け、温度に合わせて左から点ける。
+    // 色は範囲ごと（青・橙・赤）。点いたら明るい色、点いていなければ暗い色
     let (x, y) = (cx - TEMP_ARC_SIZE / 2, TEMP_CY - TEMP_ARC_SIZE / 2);
-    let zones = [
-        (scale.min, scale.orange_from, BLUE),
-        (scale.orange_from, scale.red_from, ORANGE),
-        (scale.red_from, scale.max, RED),
-    ];
-    for (from, to, c) in zones {
-        band_arc(p, x, y, TEMP_ARC_SIZE, TEMP_ARC_W, temp_to_deg(scale, from), temp_to_deg(scale, to), c);
-    }
+    let count = ((scale.max - scale.min) / TEMP_SEGMENT_STEP) as usize;
+    let segments: Vec<Segment> = (0..count)
+        .map(|i| {
+            let from = scale.min + TEMP_SEGMENT_STEP * i as i32;
+            let to = from + TEMP_SEGMENT_STEP;
+            let (lit, unlit) = if from >= scale.red_from {
+                (RED, RED_DARK)
+            } else if from >= scale.orange_from {
+                (ORANGE, ORANGE_DARK)
+            } else {
+                (BLUE, BLUE_DARK)
+            };
+            let obj = make_arc(p, x, y, TEMP_ARC_SIZE, TEMP_ARC_W);
+            let start = temp_to_deg(scale, from) % 360;
+            let end = (temp_to_deg(scale, to) - ARC_SEGMENT_GAP_DEG) % 360;
+            lv_arc_set_bg_angles(obj, start as u16, end as u16);
+            lv_obj_set_style_arc_color(obj, color(unlit), LV_PART_MAIN as lv_style_selector_t);
+            lv_obj_set_style_arc_opa(obj, 0, LV_PART_INDICATOR as lv_style_selector_t);
+            Segment { obj, lit, unlit, arc: true }
+        })
+        .collect();
 
     // 目盛り（10℃ごとの線、20℃ごとに長い線と数字）
     let r_out = TEMP_ARC_SIZE as f32 / 2.0 - TEMP_ARC_W as f32 - 3.0;
@@ -624,39 +725,43 @@ unsafe fn build_temp_gauge(
         }
     }
 
-    // 針（現在値）。位置は更新時に決める
-    let needle = line(p, (0.0, 0.0), (1.0, 1.0), 5, WHITE);
     // 数値と単位
     let value = Txt::new(centered_label(p, c"--", f.num96, WHITE, cx - 120, TEMP_CY - 44, 240));
     centered_label(p, c"°C", f.jp28, TEXT_DIM, cx - 120, TEMP_CY + 46, 240);
-    (value, needle)
+    (value, segments)
 }
 
 /// 温度重視画面：水温・油温を大きく表示する。
 unsafe fn build_temp(p: *mut lv_obj_t, f: &Fonts) -> TempPage {
-    let (water, water_needle) = build_temp_gauge(p, f, TEMP_CX_WATER, WATER_SCALE, ICON_WATER_TEMP, c"水温");
-    let (oil, oil_needle) = build_temp_gauge(p, f, TEMP_CX_OIL, OIL_SCALE, ICON_OIL, c"油温");
+    let (water, water_segments) = build_temp_gauge(p, f, TEMP_CX_WATER, WATER_SCALE, ICON_WATER_TEMP, c"水温");
+    let (oil, oil_segments) = build_temp_gauge(p, f, TEMP_CX_OIL, OIL_SCALE, ICON_OIL, c"油温");
     // 左右の区切り線
     rect(p, 398, 60, 2, 300, TRACK, 0);
-    TempPage { water, oil, water_needle, oil_needle }
+    TempPage {
+        water,
+        oil,
+        water_segments,
+        water_lit: 0,
+        oil_segments,
+        oil_lit: 0,
+        water_color: None,
+        oil_color: None,
+    }
 }
 
 /// レース画面：横長の回転数バー、回転数・ギア・車速、水温・油温。
 unsafe fn build_race(p: *mut lv_obj_t, f: &Fonts) -> RacePage {
-    // 回転数バー。背景・赤い帯は別の四角形で描き、バーの背景は透明にして、現在値だけを重ねる
-    rect(p, BAR_X, BAR_Y, BAR_W, BAR_H, TRACK, 0);
-    let red_x = BAR_X + BAR_W * RPM_REDLINE_FROM / RPM_MAX as i32;
-    rect(p, red_x, BAR_Y, BAR_X + BAR_W - red_x, BAR_H, RED, 0);
-    let rpm_bar = lv_bar_create(p);
-    lv_obj_set_pos(rpm_bar, BAR_X as lv_coord_t, BAR_Y as lv_coord_t);
-    lv_obj_set_size(rpm_bar, BAR_W as lv_coord_t, BAR_H as lv_coord_t);
-    lv_bar_set_range(rpm_bar, 0, RPM_MAX as i32);
-    lv_bar_set_value(rpm_bar, 0, 0);
-    lv_obj_set_style_bg_opa(rpm_bar, 0, LV_PART_MAIN as lv_style_selector_t);
-    lv_obj_set_style_radius(rpm_bar, 0, LV_PART_MAIN as lv_style_selector_t);
-    lv_obj_set_style_radius(rpm_bar, 0, LV_PART_INDICATOR as lv_style_selector_t);
-    lv_obj_set_style_bg_color(rpm_bar, color(CYAN), LV_PART_INDICATOR as lv_style_selector_t);
-    lv_obj_set_style_bg_opa(rpm_bar, 255, LV_PART_INDICATOR as lv_style_selector_t);
+    // 回転数バー。250rpmごとのブロックに分け、回転数に合わせて左から点ける。
+    // 通常の範囲：点いたら水色、点いていなければ暗い色。レッドゾーン：点いたら赤、点いていなければ暗い赤
+    let segments: Vec<Segment> = (0..RPM_SEGMENTS)
+        .map(|i| {
+            let x0 = BAR_X + BAR_W * i as i32 / RPM_SEGMENTS as i32;
+            let x1 = BAR_X + BAR_W * (i as i32 + 1) / RPM_SEGMENTS as i32;
+            let (lit, unlit) = segment_colors(i);
+            let obj = rect(p, x0, BAR_Y, x1 - x0 - RPM_SEGMENT_GAP, BAR_H, unlit, 0);
+            Segment { obj, lit, unlit, arc: false }
+        })
+        .collect();
     // 目盛り（500rpmごとの線、1000rpmごとに長い線と数字）
     for i in 0..=(RPM_MAX as i32 / 500) {
         let rpm = i * 500;
@@ -698,7 +803,7 @@ unsafe fn build_race(p: *mut lv_obj_t, f: &Fonts) -> RacePage {
     let oil = Txt::new(centered_label(oil_tile, c"--", f.num56, ORANGE, 150, 27, 150));
     label(oil_tile, c"°C", f.jp28, TEXT_DIM, 306, 43);
 
-    RacePage { rpm_bar, rpm, gear, speed, water, oil }
+    RacePage { segments, lit: 0, rpm, gear, speed, water, oil, water_color: None, oil_color: None }
 }
 
 /// GPS画面：GPS速度、緯度・経度、日本時間。
@@ -912,60 +1017,63 @@ unsafe fn apply_perf_monitor_visibility() -> bool {
 }
 
 unsafe fn update_general(g: &mut GeneralPage, s: &VehicleSnapshot) {
-    let rpm_text = value_or_dash(s.rpm);
-    if rpm_text != g.rpm.last {
-        lv_arc_set_value(g.rpm_arc, s.rpm.unwrap_or(0) as i16);
-    }
-    g.rpm.set(rpm_text);
+    let lit = lit_segments(s.rpm, RPM_SEGMENT_STEP, g.rpm_segments.len());
+    update_segments(&g.rpm_segments, &mut g.rpm_lit, lit);
+    g.rpm.set(value_or_dash(s.rpm));
     g.speed.set(value_or_dash(s.speed_kmh));
     g.water.set(value_or_dash(s.water_temp_c));
     g.oil.set(value_or_dash(s.oil_temp_c));
+    apply_temp_color(&g.water, &mut g.water_color, WATER_SCALE, s.water_temp_c);
+    apply_temp_color(&g.oil, &mut g.oil_color, OIL_SCALE, s.oil_temp_c);
     g.gear.set(value_or_dash(s.gear));
     let accel_text = match s.accel_pct {
         Some(p) => format!("{p}%"),
         None => "--".to_string(),
     };
-    if accel_text != g.accel.last {
-        // 未充填部分（右側）の幅。無効なときは全体を暗色にする
-        let filled = i32::from(s.accel_pct.unwrap_or(0));
-        let mask_w = ACCEL_BAR_W * (100 - filled) / 100;
-        lv_obj_set_pos(g.accel_mask, (16 + ACCEL_BAR_W - mask_w) as lv_coord_t, 372);
-        lv_obj_set_width(g.accel_mask, mask_w as lv_coord_t);
-    }
+    // 無効なときは、すべて消す
+    let lit = lit_segments(s.accel_pct.map(u16::from), ACCEL_SEGMENT_STEP, g.accel_segments.len());
+    update_segments(&g.accel_segments, &mut g.accel_lit, lit);
     g.accel.set(accel_text);
 }
 
 unsafe fn update_temp(t: &mut TempPage, s: &VehicleSnapshot) {
     t.water.set(value_or_dash(s.water_temp_c));
     t.oil.set(value_or_dash(s.oil_temp_c));
-    update_needle(&t.water_needle, TEMP_CX_WATER, WATER_SCALE, s.water_temp_c);
-    update_needle(&t.oil_needle, TEMP_CX_OIL, OIL_SCALE, s.oil_temp_c);
+    for (segs, lit_now, text, applied, scale, temp) in [
+        (&t.water_segments, &mut t.water_lit, &t.water, &mut t.water_color, WATER_SCALE, s.water_temp_c),
+        (&t.oil_segments, &mut t.oil_lit, &t.oil, &mut t.oil_color, OIL_SCALE, s.oil_temp_c),
+    ] {
+        let lit = lit_segments_from(temp.map(i32::from), scale.min, TEMP_SEGMENT_STEP, segs.len());
+        update_segments(segs, lit_now, lit);
+        apply_temp_color(text, applied, scale, temp);
+    }
 }
 
-/// 針を現在値の位置へ動かす。無効なときは隠す。
-unsafe fn update_needle(n: &Needle, cx: i32, scale: TempScale, temp: Option<i16>) {
-    let Some(temp) = temp else {
-        lv_obj_add_flag(n.line, LV_OBJ_FLAG_HIDDEN as lv_obj_flag_t);
-        return;
+/// 水温・油温の数字の色を、温度が入っているメーターの範囲の色（青・橙・赤）に合わせる（値がないときは灰色）。
+/// 温度重視・総合・レースの3画面で同じ色分けを使う。色が変わったときだけ更新する。
+unsafe fn apply_temp_color(text: &Txt, applied: &mut Option<u32>, scale: TempScale, temp: Option<i16>) {
+    let hex = match temp_zone(temp.map(i32::from), scale.orange_from, scale.red_from) {
+        Some(TempZone::Normal) => BLUE,
+        Some(TempZone::Warning) => ORANGE,
+        Some(TempZone::Danger) => RED,
+        None => GEAR_INVALID,
     };
-    lv_obj_clear_flag(n.line, LV_OBJ_FLAG_HIDDEN as lv_obj_flag_t);
-    let (cos, sin) = deg_cos_sin(temp_to_deg(scale, i32::from(temp)));
-    let r_out = TEMP_ARC_SIZE as f32 / 2.0 - TEMP_ARC_W as f32 - 3.0;
-    let (cxf, cyf) = (cx as f32, TEMP_CY as f32);
-    move_line(
-        n,
-        (cxf + (r_out - 32.0) * cos, cyf + (r_out - 32.0) * sin),
-        (cxf + (r_out + 4.0) * cos, cyf + (r_out + 4.0) * sin),
-    );
+    if *applied != Some(hex) {
+        lv_obj_set_style_text_color(text.obj, color(hex), 0);
+        *applied = Some(hex);
+    }
 }
 
 unsafe fn update_race(r: &mut RacePage, s: &VehicleSnapshot) {
-    lv_bar_set_value(r.rpm_bar, i32::from(s.rpm.unwrap_or(0)), 0);
+    let lit = lit_segments(s.rpm, RPM_SEGMENT_STEP, r.segments.len());
+    update_segments(&r.segments, &mut r.lit, lit);
     r.rpm.set(value_or_dash(s.rpm));
     r.gear.set(value_or_dash(s.gear));
     r.speed.set(value_or_dash(s.speed_kmh));
     r.water.set(value_or_dash(s.water_temp_c));
     r.oil.set(value_or_dash(s.oil_temp_c));
+    apply_temp_color(&r.water, &mut r.water_color, WATER_SCALE, s.water_temp_c);
+    apply_temp_color(&r.oil, &mut r.oil_color, OIL_SCALE, s.oil_temp_c);
 }
 
 unsafe fn update_gps(g: &mut GpsPage, s: &VehicleSnapshot) {
