@@ -56,6 +56,8 @@ tools/           CSV確認・CANログ再生等の補助ツール
 
 **ロジックは `firmware/shared` に置き、ホストで `cargo test` により検証する。** `firmware/main` は画面（LVGL）とハードウェアの処理を持ち、`shared` を呼ぶ。`firmware/main` は対象がESP32-S3で `cargo test` を動かせないため、テストが必要なロジックを `main` に直接書かない。
 
+`firmware/shared` のテストは2種類ある。各モジュールの中のテストは、例を1つずつ書いて確かめる。`firmware/shared/tests/properties.rs` は proptest（1.12、dev-dependencies。Rust 1.88 以上が必要）を使い、入力を乱数で作って「どの入力でも成り立つ性質」を確かめる（範囲を越えない、パニックしない、CSVの行を読み戻せる、あふれの件数を落とさない、など）。どちらも `cargo test` で実行される。性質のテストが失敗すると、失敗した入力が `tests/properties.proptest-regressions` に保存される。本物の不具合で保存されたものは、次から同じ入力を必ず試すよう、コミットに含める。
+
 GitHub では、プッシュ（master）とプルリクエストのたびに、`firmware/shared` と `tools/logcheck` の書式の確認（`cargo fmt --check`）・clippy（警告をエラーとして扱う）・`cargo test` を実行する（`.github/workflows/host-tests.yml`）。`firmware/main` のビルドは、この中に含めない（ESP-IDF の環境が必要なため、Mac で確かめる）。
 
 ## 各段階で残す記録

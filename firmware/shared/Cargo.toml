@@ -6,3 +6,7 @@ rust-version = "1.82"
 description = "CANメーターの共通ロジック（ESP依存なし。Macのホストで cargo test できる）"
 
 [dependencies]
+
+# テストだけで使う（firmware/main のビルドには入らない）。proptest 1.12 は Rust 1.88 以上が必要
+[dev-dependencies]
+proptest = "1.12"
